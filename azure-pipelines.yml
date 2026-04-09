@@ -1,0 +1,77 @@
+trigger:
+  - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  pythonVersion: '3.11'
+  azureSubscription: 'YOUR-AZURE-SERVICE-CONNECTION'
+  appName: 'YOUR-APP-SERVICE-NAME'
+  artifactName: 'pythonapp'
+
+stages:
+- stage: BuildAndTest
+  jobs:
+  - job: Build
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '$(pythonVersion)'
+
+    - script: |
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        echo "##vso[task.prependpath]$HOME/.local/bin"
+        uv --version
+      displayName: Install uv
+
+    - script: |
+        uv sync --frozen
+      displayName: Install dependencies
+
+    - script: |
+        uv run pytest
+      displayName: Run tests
+
+    - script: |
+        uv pip compile pyproject.toml -o requirements.txt
+      displayName: Generate requirements.txt
+
+    - script: |
+        mkdir -p $(Build.ArtifactStagingDirectory)/package
+        cp -r app $(Build.ArtifactStagingDirectory)/package/
+        cp pyproject.toml $(Build.ArtifactStagingDirectory)/package/
+        cp uv.lock $(Build.ArtifactStagingDirectory)/package/
+        cp requirements.txt $(Build.ArtifactStagingDirectory)/package/
+      displayName: Prepare package
+
+    - task: ArchiveFiles@2
+      inputs:
+        rootFolderOrFile: '$(Build.ArtifactStagingDirectory)/package'
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: '$(Build.ArtifactStagingDirectory)/$(artifactName).zip'
+        replaceExistingArchive: true
+
+    - publish: '$(Build.ArtifactStagingDirectory)/$(artifactName).zip'
+      artifact: drop
+
+- stage: Deploy
+  dependsOn: BuildAndTest
+  jobs:
+  - deployment: DeployToAzure
+    environment: dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+
+          - task: AzureWebApp@1
+            inputs:
+              azureSubscription: '$(azureSubscription)'
+              appType: 'webAppLinux'
+              appName: '$(appName)'
+              package: '$(Pipeline.Workspace)/drop/$(artifactName).zip'
+              startUpCommand: 'gunicorn --bind=0.0.0.0 --timeout 600 app.main:app'
